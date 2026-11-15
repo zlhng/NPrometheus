@@ -1,0 +1,117 @@
+name: nprometheus
+
+x-common-env: &common-env
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+  QDRANT_URL: http://qdrant:6333
+  COLLECTION: ${COLLECTION:-nprometheus}
+  EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
+  EMBED_NUM_GPU: ${EMBED_NUM_GPU:-}
+  CHAT_MODEL: ${CHAT_MODEL:-qwen3:14b}
+  VISION_MODEL: ${VISION_MODEL:-qwen2.5vl:7b}
+  NUM_CTX: ${NUM_CTX:-16384}
+  GRAPH_DB: /data/graph/symbols.db
+  MODEL_CACHE: /data/models
+
+x-host-gateway: &host-gateway
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+
+services:
+  # ---- 3. Storage -------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.12.5
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+
+  # ---- 2. Ingestion -----------------------------------------------------
+  roslyn:
+    build: ./services/roslyn
+    restart: unless-stopped
+    volumes:
+      - ${REPOS_PATH:-./data/repos}:/data/repos:ro
+
+  ingest:
+    build:
+      context: ./services
+      dockerfile: ingest/Dockerfile
+    restart: unless-stopped
+    <<: *host-gateway
+    depends_on: [qdrant, roslyn]
+    environment:
+      <<: *common-env
+      ROSLYN_URL: http://roslyn:8080
+      REPOS_DIR: /data/repos
+      DOCS_DIR: /data/docs
+      STATE_DIR: /data/state
+      DRAWING_HINTS: ${DRAWING_HINTS:-DrawingMaster}
+      VISION_MIN_CHARS: ${VISION_MIN_CHARS:-200}
+      VISION_MAX_PAGES: ${VISION_MAX_PAGES:-30}
+      POLL_SECONDS: ${POLL_SECONDS:-5}
+      PROGRESS_SECONDS: ${PROGRESS_SECONDS:-2}
+    volumes:
+      - ${REPOS_PATH:-./data/repos}:/data/repos:ro
+      - ${DOCS_PATH:-./data/docs}:/data/docs:ro
+      - graph_data:/data/graph
+      - ingest_state:/data/state
+      - model_cache:/data/models
+
+  # ---- 4. Serving -------------------------------------------------------
+  rag:
+    build:
+      context: ./services
+      dockerfile: rag/Dockerfile
+    container_name: nprometheus-rag
+    restart: unless-stopped
+    <<: *host-gateway
+    depends_on: [qdrant]
+    environment:
+      <<: *common-env
+      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-base}
+      CANDIDATES: ${CANDIDATES:-40}
+      TOP_K: ${TOP_K:-8}
+      THINK: ${THINK:-false}
+    ports:
+      - "${RAG_PORT:-8000}:8000"
+    volumes:
+      - graph_data:/data/graph
+      - model_cache:/data/models
+
+  openwebui:
+    image: ghcr.io/open-webui/open-webui:main
+    restart: unless-stopped
+    <<: *host-gateway
+    depends_on: [rag]
+    environment:
+      # The RAG service speaks the OpenAI API; it shows up as model "nprometheus".
+      OPENAI_API_BASE_URL: http://rag:8000/v1
+      OPENAI_API_KEY: local
+      # Raw Ollama models stay selectable for comparison against the RAG answer.
+      OLLAMA_BASE_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+    ports:
+      - "${WEBUI_PORT:-3000}:8080"
+    volumes:
+      - openwebui_data:/app/backend/data
+
+  # ---- Eval (run on demand: docker compose run --rm eval) ---------------
+  eval:
+    build:
+      context: ./services
+      dockerfile: rag/Dockerfile
+    profiles: [eval]
+    depends_on: [rag]
+    environment:
+      RAG_URL: http://rag:8000
+    volumes:
+      - ./eval:/eval
+    working_dir: /eval
+    command: ["python", "run_eval.py"]
+
+volumes:
+  qdrant_data:
+  graph_data:
+  ingest_state:
+  model_cache:
+  openwebui_data:

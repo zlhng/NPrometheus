@@ -1,0 +1,11 @@
+.env
+data/repos/*
+data/docs/*
+!data/**/.gitkeep
+eval/results/
+eval/questions.yaml
+__pycache__/
+*.pyc
+bin/
+obj/
+.vs/

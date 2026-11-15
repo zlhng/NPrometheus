@@ -1,0 +1,32 @@
+# Template for the eval set. Copy to questions.yaml (git-ignored, since real
+# questions quote your own code and documents) and replace the entries with
+# 15-20 questions whose answers you already know.
+#
+# For each question give at least one of:
+#   expect_paths    substrings of the file path that should be retrieved
+#                   (e.g. "DispenseController.cs", "DocMaster/Calibration")
+#   expect_symbols  substrings of the C# symbol that should be retrieved
+#                   (e.g. "DispenseController.Start")
+#   expect_answer   words/phrases the final answer must contain (case-insensitive)
+#
+# A retrieval layer scores a hit when ANY expect_paths / expect_symbols entry
+# appears in its top results. The answer scores the fraction of expect_answer
+# phrases present.
+#
+# The entries below show the four kinds of question worth covering.
+
+- question: "What does DispenseController.Start do?"            # code: a specific method
+  expect_symbols: ["DispenseController.Start"]
+  expect_answer: ["OpenValve"]
+
+- question: "Who calls DispenseController.Start?"               # graph: where-used
+  expect_symbols: ["DispenseController.Start"]
+  expect_answer: ["MainForm.btnStart_Click"]
+
+- question: "What is the calibration procedure for the vision system?"   # docs: a known section
+  expect_paths: ["DocMaster/"]
+  expect_answer: ["a phrase from that section", "another phrase"]
+
+- question: "What is the revision of drawing INTERFACE WIRING?"          # drawings: vision output
+  expect_paths: ["DrawingMaster/"]
+  expect_answer: ["R-02"]
