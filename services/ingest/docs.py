@@ -4,9 +4,10 @@ import os
 import re
 
 import fitz  # PyMuPDF
+import httpx
 from docx import Document
 
-from common import ollama
+from common import llm
 from progress import Bar
 
 log = logging.getLogger("ingest.docs")
@@ -54,6 +55,12 @@ def _is_drawing_path(rel: str) -> bool:
     return any(h in low for h in DRAWING_HINTS)
 
 
+def _page_problem(e: Exception) -> bool:
+    """True when the model server rejected this page itself (bad or oversized image);
+    the page is then indexed with its text layer only."""
+    return isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (400, 413, 422)
+
+
 def _pdf_sections(path: str, rel: str) -> list[tuple[str, dict]]:
     sections = []
     drawing = _is_drawing_path(rel)
@@ -68,10 +75,14 @@ def _pdf_sections(path: str, rel: str) -> list[tuple[str, dict]]:
                 vision_used += 1
                 try:
                     png = page.get_pixmap(dpi=150).tobytes("png")
-                    described = ollama.describe_image(png, DRAWING_PROMPT).strip()
+                    described = llm.describe_image(png, DRAWING_PROMPT).strip()
                     text = f"{text}\n\n[Drawing description]\n{described}".strip()
-                except Exception as e:  # vision is best-effort; keep the text layer
-                    log.warning("vision failed for %s p%d: %s", rel, i, e)
+                except Exception as e:
+                    if not _page_problem(e):
+                        # Server down or misconfigured (e.g. GPU pod stopped): fail the
+                        # file so it is retried, rather than indexing it without the drawing.
+                        raise
+                    log.warning("vision failed for %s p%d: %s", rel, i, e)  # keep the text layer
             if text:
                 sections.append((text, {"page": i}))
             bar.advance()

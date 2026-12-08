@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import retrieve as r
-from common import config, ollama
+from common import config, llm
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("rag")
@@ -141,7 +141,11 @@ def chat(req: ChatRequest):
     created = int(time.time())
 
     if not req.stream:
-        answer = ollama.chat(prompt) + footer
+        try:
+            answer = llm.chat(prompt) + footer
+        except Exception as e:
+            log.exception("generation failed")
+            raise HTTPException(503, f"chat model unreachable at {config.CHAT_URL or '(CHAT_URL not set)'}: {e}")
         return {
             "id": cid,
             "object": "chat.completion",
@@ -164,13 +168,14 @@ def chat(req: ChatRequest):
     def events():
         yield chunk({"role": "assistant", "content": ""})
         try:
-            for piece in ollama.chat_stream(prompt):
+            for piece in llm.chat_stream(prompt):
                 yield chunk({"content": piece})
             if footer:
                 yield chunk({"content": footer})
         except Exception as e:
             log.exception("generation failed")
-            yield chunk({"content": f"\n\n[error talking to Ollama at {config.OLLAMA_URL}: {e}]"})
+            yield chunk({"content": f"\n\n[chat model unreachable at {config.CHAT_URL or '(CHAT_URL not set)'}: {e}. "
+                                  "If the RunPod pod is stopped, start it and wait for the model to load.]"})
         yield chunk({}, "stop")
         yield "data: [DONE]\n\n"
 

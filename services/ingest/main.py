@@ -184,7 +184,11 @@ def sync_repo(repo: str, manifest: dict, plan: dict, overall: Overall) -> None:
 
 
 def list_repos() -> list[str]:
-    return sorted(d for d in os.listdir(REPOS_DIR) if os.path.isdir(os.path.join(REPOS_DIR, d)) and d not in SKIP_DIRS)
+    return sorted(
+        d
+        for d in os.listdir(REPOS_DIR)
+        if os.path.isdir(os.path.join(REPOS_DIR, d)) and d not in SKIP_DIRS and not d.startswith(".")
+    )
 
 
 def plan_repos(manifest: dict) -> dict[str, dict]:
@@ -223,8 +227,11 @@ def wait_for_dependencies() -> None:
         try:
             store.ensure_collection()
             return
+        except store.EmbeddingMismatch as e:
+            log.error("%s", e)
+            time.sleep(300)
         except Exception as e:
-            log.warning("waiting for Qdrant / Ollama embedding model: %s", e)
+            log.warning("waiting for Qdrant and the embedding server (is the RunPod pod running?): %s", e)
             time.sleep(10)
 
 

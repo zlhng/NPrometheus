@@ -1,4 +1,5 @@
 """Qdrant access: one collection holding a dense vector and a BM25 sparse vector per chunk."""
+import logging
 import re
 import uuid
 from functools import lru_cache
@@ -6,11 +7,12 @@ from functools import lru_cache
 from fastembed import SparseTextEmbedding
 from qdrant_client import QdrantClient, models
 
-from . import config, ollama
+from . import config, llm
 
 DENSE = "dense"
 SPARSE = "bm25"
 
+log = logging.getLogger("store")
 client = QdrantClient(url=config.QDRANT_URL, timeout=60)
 
 
@@ -38,10 +40,20 @@ def _sparse(vec) -> models.SparseVector:
     return models.SparseVector(indices=vec.indices.tolist(), values=vec.values.tolist())
 
 
+class EmbeddingMismatch(RuntimeError):
+    pass
+
+
 def ensure_collection() -> None:
+    dim = len(llm.embed(["dimension probe"])[0])
     if client.collection_exists(config.COLLECTION):
+        have = client.get_collection(config.COLLECTION).config.params.vectors[DENSE].size
+        if have != dim:
+            raise EmbeddingMismatch(
+                f"collection '{config.COLLECTION}' holds {have}-dim vectors but {config.EMBED_MODEL} "
+                f"returns {dim}: the embedding model changed. Rebuild the index (see README)."
+            )
         return
-    dim = len(ollama.embed(["dimension probe"])[0])
     client.create_collection(
         config.COLLECTION,
         vectors_config={DENSE: models.VectorParams(size=dim, distance=models.Distance.COSINE)},
@@ -66,7 +78,7 @@ def upsert_chunks(chunks: list[dict], on_progress=None) -> None:
     if not chunks:
         return
     texts = [c.pop("embed_text", None) or c["text"] for c in chunks]
-    dense = ollama.embed(texts, on_batch=on_progress)
+    dense = llm.embed(texts, on_batch=on_progress)
     sparse = list(_bm25().embed([lexical_text(t) for t in texts]))
     points = []
     for i, c in enumerate(chunks):
@@ -83,8 +95,19 @@ def upsert_chunks(chunks: list[dict], on_progress=None) -> None:
 
 
 def search(query: str, limit: int, mode: str = "hybrid") -> list[dict]:
-    """mode: 'dense', 'bm25' or 'hybrid' (reciprocal rank fusion of both)."""
-    dense_q = ollama.embed_query(query) if mode != "bm25" else None
+    """mode: 'dense', 'bm25' or 'hybrid' (reciprocal rank fusion of both).
+
+    In hybrid mode an unreachable embedding server (GPU pod stopped) degrades
+    to keyword search instead of failing."""
+    dense_q = None
+    if mode != "bm25":
+        try:
+            dense_q = llm.embed_query(query)
+        except Exception as e:
+            if mode == "dense":
+                raise
+            log.warning("embedding server unavailable, keyword search only: %s", e)
+            mode = "bm25"
     sparse_q = _sparse(next(iter(_bm25().query_embed(lexical_text(query))))) if mode != "dense" else None
 
     if mode == "dense":
