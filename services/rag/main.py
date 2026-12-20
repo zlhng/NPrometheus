@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import retrieve as r
+import verify
 from common import config, ollama
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -20,10 +21,11 @@ MODEL_ID = "nprometheus"
 # leaving half the window for the conversation and the answer).
 CONTEXT_CHARS = config.NUM_CTX * 2
 
-SYSTEM = """You are NPrometheus, an engineering assistant for an internal C# codebase and its documentation.
+SYSTEM = """You are NPrometheus, an engineering assistant for an internal C# codebase, its documentation, and the machines and components those documents describe.
 Answer using ONLY the numbered sources and the symbol graph below.
 - Cite sources inline as [1], [2] after the statements they support.
 - Name files, classes and methods exactly as they appear in the sources.
+- Copy model numbers, part numbers, settings and measurements exactly as written in the sources, with their units.
 - If the sources do not contain the answer, say so plainly and say what you would need to see. Do not guess.
 - Be concise. Show code only when it helps."""
 
@@ -136,19 +138,26 @@ def chat(req: ChatRequest):
     else:
         prompt, hits = build_messages(question, history)
     footer = sources_footer(hits)
+    source_texts = [h.get("text", "") for h in hits]
 
     cid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
     if not req.stream:
-        answer = ollama.chat(prompt) + footer
+        answer = ollama.chat(prompt)
+        content = answer + verify.footer(answer, source_texts) + footer
         return {
             "id": cid,
             "object": "chat.completion",
             "created": created,
             "model": MODEL_ID,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+            # Not part of the OpenAI schema; clients ignore it. Read by the eval.
+            "grounding": {
+                "values": verify.checkable_values(answer) if hits else [],
+                "unsupported": verify.unsupported(answer, source_texts) if hits else [],
+            },
         }
 
     def chunk(delta: dict, finish: str | None = None) -> str:
@@ -164,8 +173,13 @@ def chat(req: ChatRequest):
     def events():
         yield chunk({"role": "assistant", "content": ""})
         try:
+            pieces = []
             for piece in ollama.chat_stream(prompt):
+                pieces.append(piece)
                 yield chunk({"content": piece})
+            check = verify.footer("".join(pieces), source_texts)
+            if check:
+                yield chunk({"content": check})
             if footer:
                 yield chunk({"content": footer})
         except Exception as e:
