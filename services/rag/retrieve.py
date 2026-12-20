@@ -1,13 +1,10 @@
 """Retrieval pipeline: hybrid search -> cross-encoder rerank -> symbol-graph lookup."""
-import logging
 import re
 from functools import lru_cache
 
 from fastembed.rerank.cross_encoder import TextCrossEncoder
 
-from common import config, graph, llm, store
-
-log = logging.getLogger("retrieve")
+from common import config, graph, store
 
 MODES = ("dense", "bm25", "hybrid", "rerank")
 
@@ -22,18 +19,11 @@ _IDENTIFIER = re.compile(r"\b(?:[A-Za-z_]\w*\.)+[A-Za-z_]\w*\b|\b[A-Z][a-z0-9]+[
 
 @lru_cache(maxsize=1)
 def _reranker() -> TextCrossEncoder:
-    return TextCrossEncoder(config.LOCAL_RERANK_MODEL, cache_dir=config.MODEL_CACHE)
+    return TextCrossEncoder(config.RERANK_MODEL, cache_dir=config.MODEL_CACHE)
 
 
 def warm_up() -> None:
-    if not config.RERANK_URL:
-        _reranker()
-
-
-def _scores(query: str, docs: list[str]) -> list[float]:
-    if config.RERANK_URL:
-        return llm.rerank_remote(query, docs)
-    return [float(s) for s in _reranker().rerank(query, docs)]
+    _reranker()
 
 
 def rerank(query: str, hits: list[dict], top_k: int) -> list[dict]:
@@ -41,11 +31,7 @@ def rerank(query: str, hits: list[dict], top_k: int) -> list[dict]:
         return []
     # Rerank on the same text that was embedded-ish: location line + body.
     docs = [f"{h['path']} {h.get('symbol', '')}\n{h['text']}"[:4000] for h in hits]
-    try:
-        scores = _scores(query, docs)
-    except Exception as e:  # reranker down (GPU pod stopped): keep the hybrid order
-        log.warning("reranker unavailable, using hybrid order: %s", e)
-        return hits[:top_k]
+    scores = list(_reranker().rerank(query, docs))
     ranked = sorted(zip(hits, scores), key=lambda x: x[1], reverse=True)
     return [{**h, "score": float(s)} for h, s in ranked[:top_k]]
 

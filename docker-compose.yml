@@ -1,58 +1,28 @@
 name: nprometheus
 
-# Runs on the OCI Always Free VM (Ampere A1, arm64). The models run on a RunPod
-# GPU pod (runpod/start.sh); Cloudflare Tunnel publishes Open WebUI.
-# Host ports are bound to 127.0.0.1 only: nothing is reachable from the internet
-# except through the tunnel.
-
-x-models-env: &models-env
+x-common-env: &common-env
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
   QDRANT_URL: http://qdrant:6333
   COLLECTION: ${COLLECTION:-nprometheus}
-  CHAT_URL: ${CHAT_URL:-}
-  CHAT_API_KEY: ${CHAT_API_KEY:-}
-  CHAT_MODEL: ${CHAT_MODEL:-Qwen/Qwen3.8-27B}
-  VISION_URL: ${VISION_URL:-}
-  VISION_API_KEY: ${VISION_API_KEY:-}
-  VISION_MODEL: ${VISION_MODEL:-}
-  EMBED_URL: ${EMBED_URL:-}
-  EMBED_API_KEY: ${EMBED_API_KEY:-}
-  EMBED_MODEL: ${EMBED_MODEL:-Qwen/Qwen3-Embedding-4B}
-  EMBED_DIMENSIONS: ${EMBED_DIMENSIONS:-}
-  NUM_CTX: ${NUM_CTX:-32768}
-  THINK: ${THINK:-false}
+  EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
+  EMBED_NUM_GPU: ${EMBED_NUM_GPU:-}
+  CHAT_MODEL: ${CHAT_MODEL:-qwen3:14b}
+  VISION_MODEL: ${VISION_MODEL:-qwen2.5vl:7b}
+  NUM_CTX: ${NUM_CTX:-16384}
   GRAPH_DB: /data/graph/symbols.db
   MODEL_CACHE: /data/models
 
-services:
-  # ---- 1. Data sources ----------------------------------------------------
-  sync:
-    build:
-      context: ./services
-      dockerfile: sync/Dockerfile
-    restart: unless-stopped
-    environment:
-      GITHUB_REPOS: ${GITHUB_REPOS:-}
-      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
-      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
-      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
-      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
-      R2_BUCKET: ${R2_BUCKET:-}
-      R2_PREFIX: ${R2_PREFIX:-}
-      SYNC_SECONDS: ${SYNC_SECONDS:-300}
-      REPOS_DIR: /data/repos
-      DOCS_DIR: /data/docs
-      STATE_DIR: /data/sync-state
-    volumes:
-      - repos:/data/repos
-      - docs:/data/docs
-      - sync_state:/data/sync-state
+x-host-gateway: &host-gateway
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
 
+services:
   # ---- 3. Storage -------------------------------------------------------
   qdrant:
     image: qdrant/qdrant:v1.12.5
     restart: unless-stopped
     ports:
-      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+      - "${QDRANT_PORT:-6333}:6333"
     volumes:
       - qdrant_data:/qdrant/storage
 
@@ -61,16 +31,17 @@ services:
     build: ./services/roslyn
     restart: unless-stopped
     volumes:
-      - repos:/data/repos:ro
+      - ${REPOS_PATH:-./data/repos}:/data/repos:ro
 
   ingest:
     build:
       context: ./services
       dockerfile: ingest/Dockerfile
     restart: unless-stopped
-    depends_on: [qdrant, roslyn, sync]
+    <<: *host-gateway
+    depends_on: [qdrant, roslyn]
     environment:
-      <<: *models-env
+      <<: *common-env
       ROSLYN_URL: http://roslyn:8080
       REPOS_DIR: /data/repos
       DOCS_DIR: /data/docs
@@ -81,8 +52,8 @@ services:
       POLL_SECONDS: ${POLL_SECONDS:-5}
       PROGRESS_SECONDS: ${PROGRESS_SECONDS:-2}
     volumes:
-      - repos:/data/repos:ro
-      - docs:/data/docs:ro
+      - ${REPOS_PATH:-./data/repos}:/data/repos:ro
+      - ${DOCS_PATH:-./data/docs}:/data/docs:ro
       - graph_data:/data/graph
       - ingest_state:/data/state
       - model_cache:/data/models
@@ -94,18 +65,16 @@ services:
       dockerfile: rag/Dockerfile
     container_name: nprometheus-rag
     restart: unless-stopped
+    <<: *host-gateway
     depends_on: [qdrant]
     environment:
-      <<: *models-env
-      RERANK_URL: ${RERANK_URL:-}
-      RERANK_API_KEY: ${RERANK_API_KEY:-}
-      RERANK_MODEL: ${RERANK_MODEL:-Qwen/Qwen3-Reranker-0.6B}
-      RERANK_TEMPLATE: ${RERANK_TEMPLATE:-qwen3}
-      LOCAL_RERANK_MODEL: ${LOCAL_RERANK_MODEL:-BAAI/bge-reranker-base}
+      <<: *common-env
+      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-base}
       CANDIDATES: ${CANDIDATES:-40}
       TOP_K: ${TOP_K:-8}
+      THINK: ${THINK:-false}
     ports:
-      - "127.0.0.1:${RAG_PORT:-8000}:8000"
+      - "${RAG_PORT:-8000}:8000"
     volumes:
       - graph_data:/data/graph
       - model_cache:/data/models
@@ -113,28 +82,18 @@ services:
   openwebui:
     image: ghcr.io/open-webui/open-webui:main
     restart: unless-stopped
+    <<: *host-gateway
     depends_on: [rag]
     environment:
-      # Two OpenAI-style connections: the RAG service (model "nprometheus") and the
-      # raw chat model on RunPod, for comparing an answer with and without retrieval.
-      OPENAI_API_BASE_URLS: "http://rag:8000/v1;${CHAT_URL:-http://rag:8000/v1}"
-      OPENAI_API_KEYS: "local;${CHAT_API_KEY:-local}"
-      ENABLE_OLLAMA_API: "false"
-      WEBUI_URL: ${WEBUI_URL:-}
+      # The RAG service speaks the OpenAI API; it shows up as model "nprometheus".
+      OPENAI_API_BASE_URL: http://rag:8000/v1
+      OPENAI_API_KEY: local
+      # Raw Ollama models stay selectable for comparison against the RAG answer.
+      OLLAMA_BASE_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
     ports:
-      - "127.0.0.1:${WEBUI_PORT:-3000}:8080"
+      - "${WEBUI_PORT:-3000}:8080"
     volumes:
       - openwebui_data:/app/backend/data
-
-  # ---- Public access: Cloudflare Tunnel -> openwebui:8080 ----------------
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    restart: unless-stopped
-    profiles: [tunnel]
-    depends_on: [openwebui]
-    command: tunnel --no-autoupdate run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
 
   # ---- Eval (run on demand: docker compose run --rm eval) ---------------
   eval:
@@ -151,9 +110,6 @@ services:
     command: ["python", "run_eval.py"]
 
 volumes:
-  repos:
-  docs:
-  sync_state:
   qdrant_data:
   graph_data:
   ingest_state:
