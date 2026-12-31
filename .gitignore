@@ -9,3 +9,8 @@ __pycache__/
 bin/
 obj/
 .vs/
+
+/mobile/out/
+/mobile/private/
+/mobile/*.apk
+/mobile/*.apk.idsig

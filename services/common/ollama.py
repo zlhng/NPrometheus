@@ -1,6 +1,7 @@
 """Thin client for the Ollama instance running on the host."""
 import base64
 import json
+import os
 from typing import Iterator
 
 import httpx
@@ -44,21 +45,27 @@ def _chat_body(messages: list[dict], model: str, stream: bool, temperature: floa
 
 
 def chat(messages: list[dict], model: str | None = None, temperature: float = 0.2) -> str:
-    r = _client.post("/api/chat", json=_chat_body(messages, model or config.CHAT_MODEL, False, temperature))
-    r.raise_for_status()
-    return r.json()["message"]["content"]
+    # Each token resets the idle timeout while the caller still gets a full answer.
+    return "".join(chat_stream(messages, model, temperature))
 
 
 def chat_stream(messages: list[dict], model: str | None = None, temperature: float = 0.2) -> Iterator[str]:
     body = _chat_body(messages, model or config.CHAT_MODEL, True, temperature)
-    with _client.stream("POST", "/api/chat", json=body) as r:
+    timeout = httpx.Timeout(float(os.getenv("OLLAMA_CHAT_TIMEOUT", "1800")), connect=10)
+    with _client.stream("POST", "/api/chat", json=body, timeout=timeout) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if not line:
                 continue
-            piece = json.loads(line).get("message", {}).get("content", "")
+            event = json.loads(line)
+            if event.get("error"):
+                raise RuntimeError(event["error"])
+            piece = event.get("message", {}).get("content", "")
             if piece:
                 yield piece
+            if event.get("done"):
+                return
+        raise RuntimeError("Ollama closed the stream before completion")
 
 
 def describe_image(png: bytes, prompt: str) -> str:

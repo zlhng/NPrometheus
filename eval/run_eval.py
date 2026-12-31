@@ -53,6 +53,7 @@ def main() -> int:
     ap.add_argument("--top-k", type=int, default=8)
     ap.add_argument("--no-answers", action="store_true", help="skip generation, score retrieval only")
     ap.add_argument("--resume", help="continue the run recorded in this results/*.jsonl file")
+    ap.add_argument("--report", help="destination for the summary JSON")
     args = ap.parse_args()
 
     try:
@@ -61,10 +62,19 @@ def main() -> int:
     except FileNotFoundError:
         print(f"{args.questions} not found: copy questions.example.yaml to questions.yaml and fill it in", file=sys.stderr)
         return 2
-    client = httpx.Client(base_url=RAG_URL, timeout=900)
+    client = httpx.Client(base_url=RAG_URL, timeout=httpx.Timeout(3600, connect=15))
 
     os.makedirs("results", exist_ok=True)
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    # Both Compose and mobile evaluators share this directory.
+    if sys.platform == "linux":
+        import fcntl
+        lock = open("results/.eval.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("An evaluation is already running", file=sys.stderr)
+            return 3
     log_path = args.resume or os.path.join("results", stamp + ".jsonl")
     done = {}
     if args.resume:
@@ -83,7 +93,13 @@ def main() -> int:
             rows.append(done[q["question"]])
             continue
         try:
-            row = score(client, q, args)
+            while True:
+                try:
+                    row = score(client, q, args)
+                    break
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError) as exc:
+                    print(f"[{i}/{len(questions)}] RAG unavailable ({exc}), retrying in 60s", file=sys.stderr)
+                    time.sleep(60)
         except (httpx.HTTPError, KeyError, ValueError) as e:
             failed += 1
             print(f"[{i}/{len(questions)}] FAILED {type(e).__name__}: {e}", file=sys.stderr)
@@ -122,7 +138,7 @@ def main() -> int:
 
     if failed:
         print(f"\n{failed} question(s) failed and are not scored; rerun with --resume {log_path} to retry them")
-    out = os.path.join("results", stamp + ".json")
+    out = args.report or os.path.join("results", stamp + ".json")
     with open(out, "w", encoding="utf-8") as f:
         json.dump({"top_k": args.top_k, "summary": summary, "failed": failed, "rows": rows}, f, indent=2)
     print(f"\nDetails (retrieved chunks, answers): eval/{out.replace(os.sep, '/')}")

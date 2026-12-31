@@ -1,0 +1,25 @@
+services:
+  mobile:
+    image: nprometheus-rag
+    restart: unless-stopped
+    working_dir: /eval
+    command: ["python", "/mobile.py"]
+    environment:
+      COLLECTION: ${COLLECTION:-nprometheus}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      EMBED_MODEL: ${EMBED_MODEL:-qwen3-embedding:0.6b}
+      EMBED_NUM_GPU: ${EMBED_NUM_GPU:-}
+      RAG_URL: http://rag:8000
+    ports:
+      - "100.101.95.88:8787:8787"
+    volumes:
+      - model_cache:/data/models
+      - ./mobile/out/ocr:/ocr:ro
+      - ./mobile/server.py:/mobile.py:ro
+      - ./mobile/private/upload-key.txt:/key:ro
+      - ./eval:/eval:ro
+      - ./eval/results:/eval/results
+      - ${REPOS_PATH:-./data/repos}:/data/repos
+      - ${DOCS_PATH:-./data/docs}:/data/docs
+      - ingest_state:/state:ro
+
